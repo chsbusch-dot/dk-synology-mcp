@@ -8,9 +8,9 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from ..utils.formatters import format_timestamp, handle_synology_error, error_response
+from ..utils.formatters import error_response, format_timestamp, handle_synology_error
 
 
 class TaskSchedulerNasInput(BaseModel):
@@ -36,6 +36,22 @@ def register_task_scheduler_tools(mcp, conn_mgr) -> None:
 
     def _ts(nas=None):
         return conn_mgr.get_client("task_scheduler", nas)
+
+    def _resolve_owner(ts, task_id: int) -> Optional[str]:
+        """Resolve a task's real_owner, required by get_task_config/task_run/task_set_enable.
+
+        The DSM TaskScheduler API keys these calls on (task_id, real_owner); the owner is
+        carried in the task list (usually "root"). It is looked up here so callers still pass
+        only task_id. Returns None when no task has that id.
+        """
+        result = ts.get_task_list(limit=200)
+        data = (result or {}).get("data") or {}
+        tasks = data.get("tasks", data) if isinstance(data, dict) else data
+        if isinstance(tasks, list):
+            for t in tasks:
+                if t.get("id") == task_id:
+                    return t.get("real_owner") or t.get("owner")
+        return None
 
     @mcp.tool(
         name="synology_scheduled_tasks_list",
@@ -72,7 +88,10 @@ def register_task_scheduler_tools(mcp, conn_mgr) -> None:
         """Get detailed info about a specific scheduled task."""
         try:
             ts = _ts(params.nas)
-            result = ts.get_task_config(task_id=params.task_id)
+            owner = _resolve_owner(ts, params.task_id)
+            if owner is None:
+                return error_response(f"Task {params.task_id} not found")
+            result = ts.get_task_config(task_id=params.task_id, real_owner=owner)
             if not result or "data" not in result:
                 return error_response(f"Task {params.task_id} not found")
             return json.dumps(result["data"], indent=2, default=str)
@@ -87,7 +106,10 @@ def register_task_scheduler_tools(mcp, conn_mgr) -> None:
         """Trigger immediate execution of a scheduled task."""
         try:
             ts = _ts(params.nas)
-            result = ts.task_run(task_id=params.task_id)
+            owner = _resolve_owner(ts, params.task_id)
+            if owner is None:
+                return error_response(f"Task {params.task_id} not found")
+            ts.task_run(task_id=params.task_id, real_owner=owner)
             return json.dumps({"status": "success", "action": "triggered", "task_id": params.task_id}, indent=2)
         except Exception as e:
             return handle_synology_error(e, "Run task")
@@ -100,7 +122,10 @@ def register_task_scheduler_tools(mcp, conn_mgr) -> None:
         """Enable or disable a scheduled task."""
         try:
             ts = _ts(params.nas)
-            result = ts.task_set_enable(task_id=params.task_id, enable=params.enabled)
+            owner = _resolve_owner(ts, params.task_id)
+            if owner is None:
+                return error_response(f"Task {params.task_id} not found")
+            ts.task_set_enable(task_id=params.task_id, real_owner=owner, enable=params.enabled)
             action = "enabled" if params.enabled else "disabled"
             return json.dumps({"status": "success", "action": action, "task_id": params.task_id}, indent=2)
         except Exception as e:
